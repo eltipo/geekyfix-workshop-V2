@@ -1,0 +1,24 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Datos de producción
+data/
+db.json
+uploads/
+
+# Ignorar la carpeta public para gestión manual en GitHub
+
+# Firebase Configuration and Secrets
+firebase-applet-config.json
+firebase-config.json
+firebase-blueprint.json
+DRAFT_firestore.rules
+firestore.rules
+
+
