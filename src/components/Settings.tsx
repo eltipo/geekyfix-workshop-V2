@@ -454,7 +454,7 @@ export function Settings() {
             )}
             <input 
               type="file" 
-              accept=".zip" 
+              accept=".zip,.json" 
               className="hidden" 
               onChange={handleRestoreClick} 
               disabled={isRestoring}

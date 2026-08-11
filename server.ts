@@ -19,6 +19,7 @@ import {
 import { eq, inArray } from "drizzle-orm";
 import { db } from "./src/db/index.js";
 import { migrate } from "drizzle-orm/better-sqlite3/migrator";
+import { migrateDataFromJson } from "./src/db/migrate-data.js";
 import {
   clients, devices, tickets, tools, budgets, serviceTypes,
   serviceTasks, projects, receivables, transactions, installments,
@@ -53,7 +54,7 @@ async function initDb() {
 
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
-    if (file.fieldname === "backup" || file.fieldname === "msinfo" || file.fieldname === "dxdiag") {
+    if (file.fieldname === "backup" || file.fieldname === "chunk" || file.fieldname === "msinfo" || file.fieldname === "dxdiag") {
       cb(null, DATA_DIR);
     } else {
       cb(null, UPLOADS_DIR);
@@ -765,19 +766,126 @@ app.post("/api/hidden-transactions/:id", async (req, res) => {
 app.get("/api/backup", async (req, res) => {
   try {
     const archive = archiver('zip', { zlib: { level: 9 } });
+    archive.on('error', (err) => {
+      console.error("Archiver error:", err);
+      if (!res.headersSent) res.status(500).json({ error: "Backup failed" });
+    });
     res.attachment(`geekyfix_backup_${new Date().toISOString().split('T')[0]}.zip`);
     archive.pipe(res);
     archive.file(path.join(DATA_DIR, "db.sqlite"), { name: 'db.sqlite' });
-    archive.file(path.join(DATA_DIR, "db.sqlite-wal"), { name: 'db.sqlite-wal' });
-    archive.file(path.join(DATA_DIR, "db.sqlite-shm"), { name: 'db.sqlite-shm' });
+    
+    const walPath = path.join(DATA_DIR, "db.sqlite-wal");
+    const shmPath = path.join(DATA_DIR, "db.sqlite-shm");
+    if (await fs.access(walPath).then(() => true).catch(() => false)) {
+      archive.file(walPath, { name: 'db.sqlite-wal' });
+    }
+    if (await fs.access(shmPath).then(() => true).catch(() => false)) {
+      archive.file(shmPath, { name: 'db.sqlite-shm' });
+    }
+    
     archive.directory(UPLOADS_DIR, 'uploads');
     await archive.finalize();
-  } catch (error) { res.status(500).json({ error: "Backup failed" }); }
+  } catch (error) { 
+    if (!res.headersSent) res.status(500).json({ error: "Backup failed" }); 
+  }
+});
+
+app.post("/api/restore/chunk", upload.single("chunk"), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: "No chunk uploaded" });
+  try {
+    const { uploadId, chunkIndex, totalChunks, filename, mimetype } = req.body;
+    const chunkPath = req.file.path;
+    const finalPath = path.join(DATA_DIR, `temp_upload_${uploadId}`);
+
+    const chunkData = await fs.readFile(chunkPath);
+    await fs.appendFile(finalPath, chunkData);
+    await fs.unlink(chunkPath).catch(() => {});
+
+    if (parseInt(chunkIndex) === parseInt(totalChunks) - 1) {
+      // Last chunk received, run the restore logic!
+      const isJson = filename.toLowerCase().endsWith('.json') || mimetype === 'application/json';
+      
+      if (isJson) {
+         try {
+           const rawData = JSON.parse(await fs.readFile(finalPath, 'utf-8'));
+           await migrateDataFromJson(rawData);
+           await fs.copyFile(finalPath, path.join(DATA_DIR, "db.json"));
+         } catch (err: any) {
+           await fs.unlink(finalPath).catch(() => {});
+           return res.status(500).json({ error: "Error migrando datos desde json: " + err.message });
+         }
+         await fs.unlink(finalPath).catch(() => {});
+         return res.json({ success: true, message: "Restore completed. Restart server to apply." });
+      }
+
+      const tempDir = path.join(DATA_DIR, "temp_restore_" + uuidv4());
+      await fs.mkdir(tempDir, { recursive: true });
+      await new Promise((resolve, reject) => {
+        createReadStream(finalPath)
+          .pipe(unzipper.Extract({ path: tempDir }))
+          .on('close', resolve)
+          .on('error', reject);
+      });
+
+      const entries = await fs.readdir(tempDir);
+      
+      if (entries.includes("db.json") && !entries.includes("db.sqlite")) {
+         const jsonPath = path.join(tempDir, "db.json");
+         await fs.copyFile(jsonPath, path.join(DATA_DIR, "db.json"));
+         try {
+           const rawData = JSON.parse(await fs.readFile(jsonPath, 'utf-8'));
+           await migrateDataFromJson(rawData);
+         } catch (err: any) {
+           await fs.rm(tempDir, { recursive: true, force: true });
+           await fs.unlink(finalPath);
+           return res.status(500).json({ error: "Data migration from db.json failed: " + err.message });
+         }
+      }
+      
+      if (entries.includes("db.sqlite")) {
+        await fs.copyFile(path.join(tempDir, "db.sqlite"), path.join(DATA_DIR, "db.sqlite"));
+      }
+      if (entries.includes("db.sqlite-wal")) {
+        await fs.copyFile(path.join(tempDir, "db.sqlite-wal"), path.join(DATA_DIR, "db.sqlite-wal"));
+      }
+      if (entries.includes("db.sqlite-shm")) {
+        await fs.copyFile(path.join(tempDir, "db.sqlite-shm"), path.join(DATA_DIR, "db.sqlite-shm"));
+      }
+      if (entries.includes("uploads")) {
+        await fs.rm(UPLOADS_DIR, { recursive: true, force: true }).catch(() => {});
+        await fs.rename(path.join(tempDir, "uploads"), UPLOADS_DIR);
+      }
+      await fs.rm(tempDir, { recursive: true, force: true });
+      await fs.unlink(finalPath);
+      res.json({ success: true, message: "Restore completed. Restart server to apply." });
+
+    } else {
+      res.json({ success: true, message: "Chunk received" });
+    }
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.post("/api/restore", upload.single("backup"), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: "No backup file uploaded" });
   try {
+    const uploadedPath = req.file.path;
+    const isJson = req.file.originalname.toLowerCase().endsWith('.json') || req.file.mimetype === 'application/json';
+
+    if (isJson) {
+       try {
+         const rawData = JSON.parse(await fs.readFile(uploadedPath, 'utf-8'));
+         await migrateDataFromJson(rawData);
+         await fs.copyFile(uploadedPath, path.join(DATA_DIR, "db.json"));
+       } catch (err: any) {
+         await fs.unlink(uploadedPath).catch(() => {});
+         return res.status(500).json({ error: "Error migrando datos desde json: " + err.message });
+       }
+       await fs.unlink(uploadedPath).catch(() => {});
+       return res.json({ success: true, message: "Restore completed. Restart server to apply." });
+    }
+
     const zipPath = req.file.path;
     const tempDir = path.join(DATA_DIR, "temp_restore_" + uuidv4());
     await fs.mkdir(tempDir, { recursive: true });
@@ -789,10 +897,18 @@ app.post("/api/restore", upload.single("backup"), async (req, res) => {
     });
 
     const entries = await fs.readdir(tempDir);
-    // Support both old JSON backup and new SQLite backup!
-    if (entries.includes("db.json")) {
-       await fs.copyFile(path.join(tempDir, "db.json"), path.join(DATA_DIR, "db.json"));
-       // Note: in a real environment we would trigger the migration script here
+    
+    if (entries.includes("db.json") && !entries.includes("db.sqlite")) {
+       const jsonPath = path.join(tempDir, "db.json");
+       await fs.copyFile(jsonPath, path.join(DATA_DIR, "db.json"));
+       try {
+         const rawData = JSON.parse(await fs.readFile(jsonPath, 'utf-8'));
+         await migrateDataFromJson(rawData);
+       } catch (err: any) {
+         await fs.rm(tempDir, { recursive: true, force: true });
+         await fs.unlink(zipPath);
+         return res.status(500).json({ error: "Data migration from db.json failed: " + err.message });
+       }
     }
     
     if (entries.includes("db.sqlite")) {

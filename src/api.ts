@@ -373,27 +373,39 @@ export const api = {
     window.location.href = `/api/backup${token ? `?token=${token}` : ''}`;
   },
   restoreData: async (file: File): Promise<{ success: boolean; message: string }> => {
-    const formData = new FormData();
-    formData.append("backup", file);
+    const CHUNK_SIZE = 1024 * 1024; // 1MB chunks to bypass 413 limits
+    const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+    const uploadId = crypto.randomUUID ? crypto.randomUUID() : Date.now().toString();
+
     try {
-      const res = await fetch("/api/restore", {
-        method: "POST",
-        body: formData,
-      });
-      
-      const text = await res.text();
-      try {
-        const json = JSON.parse(text);
+      for (let i = 0; i < totalChunks; i++) {
+        const start = i * CHUNK_SIZE;
+        const end = Math.min(start + CHUNK_SIZE, file.size);
+        const chunk = file.slice(start, end);
+
+        const formData = new FormData();
+        formData.append("chunk", chunk);
+        formData.append("uploadId", uploadId);
+        formData.append("chunkIndex", i.toString());
+        formData.append("totalChunks", totalChunks.toString());
+        formData.append("filename", file.name);
+        formData.append("mimetype", file.type || "");
+
+        const res = await fetch("/api/restore/chunk", {
+          method: "POST",
+          body: formData,
+        });
+
         if (!res.ok) {
-          return { success: false, message: json.error || `Error ${res.status}` };
+          const text = await res.text();
+          return { success: false, message: `Error subiendo parte ${i + 1}: ${text}` };
         }
-        return json;
-      } catch (e) {
-        if (!res.ok) {
-          return { success: false, message: `Error del servidor (${res.status}): ${text.substring(0, 100)}` };
+
+        if (i === totalChunks - 1) {
+          return await res.json();
         }
-        return { success: false, message: "Respuesta del servidor no válida." };
       }
+      return { success: false, message: "Error inesperado en subida." };
     } catch (error) {
       console.error("Network error during restore:", error);
       return { success: false, message: "Error de red al intentar restaurar." };
